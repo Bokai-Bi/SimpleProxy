@@ -8,5 +8,5 @@ proxy_core = { path = "../proxy_core" }
 tokio = { workspace = true }
 serde = { workspace = true }
 tun-rs = { workspace = true }
-etherparse = "0.20.2"
-rand = "0.8.5"
+etherparse = { workspace = true }
+rand = { workspace = true }
