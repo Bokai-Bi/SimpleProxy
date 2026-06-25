@@ -1,0 +1,11 @@
+[package]
+name = "proxy_core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tokio = { workspace = true }
+serde = { workspace = true }
+postcard = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
