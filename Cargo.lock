@@ -628,6 +628,7 @@ name = "proxy_server"
 version = "0.1.0"
 dependencies = [
  "proxy_core",
+ "rand",
  "serde",
  "tokio",
 ]

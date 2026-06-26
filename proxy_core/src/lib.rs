@@ -7,6 +7,12 @@ use std::path::Path;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Protocol {
+    Tcp,
+    Udp,
+}
+
 /// Represents all protocol messages transferred over the control connection.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum Message {
@@ -16,6 +22,7 @@ pub enum Message {
         key: String,
         target_addr: String,
         target_port: u16,
+        protocol: Protocol,
     },
     /// Server handshake response indicating success or failure.
     Response { success: bool, message: String },
@@ -132,6 +139,7 @@ mod tests {
             key: "secret_key".to_string(),
             target_addr: "127.0.0.1".to_string(),
             target_port: 8080,
+            protocol: Protocol::Tcp,
         };
 
         let mut buffer = Vec::new();

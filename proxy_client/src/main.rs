@@ -1,13 +1,11 @@
-#![deny(unsafe_code)]
-
-use proxy_core::{ClientConfig, Message, ProxyError, read_message, write_message};
+use proxy_core::{ClientConfig, Message, Protocol, ProxyError, read_message, write_message};
 use std::collections::HashMap;
 use std::env;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::process;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tun_rs::DeviceBuilder;
@@ -18,25 +16,31 @@ struct FiveTuple {
     dst_ip: [u8; 4],
     src_port: u16,
     dst_port: u16,
+    protocol: Protocol,
 }
 
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-struct HostPacket {
-    seq: u32,
-    ack: u32,
-    syn: bool,
-    ack_flag: bool,
-    rst: bool,
-    fin: bool,
-    psh: bool,
-    payload: Vec<u8>,
+struct Registry {
+    tcp_streams: HashMap<FiveTuple, mpsc::Sender<Vec<u8>>>,
+    udp_streams: HashMap<FiveTuple, mpsc::Sender<Vec<u8>>>,
+    udp_tuple_to_id: HashMap<FiveTuple, u32>,
+    udp_id_to_tuple: HashMap<u32, (FiveTuple, Arc<Mutex<tokio::time::Instant>>)>,
 }
 
 /// Represents the registry for tracking active streams.
-type StreamRegistry = Arc<Mutex<HashMap<FiveTuple, mpsc::Sender<HostPacket>>>>;
+type StreamRegistry = Arc<Mutex<Registry>>;
 
-fn parse_packet(buf: &[u8]) -> Option<(FiveTuple, HostPacket)> {
+enum ParsedPacket {
+    Tcp {
+        five_tuple: FiveTuple,
+        syn: bool,
+    },
+    Udp {
+        five_tuple: FiveTuple,
+        payload: Vec<u8>,
+    },
+}
+
+fn parse_packet(buf: &[u8]) -> Option<ParsedPacket> {
     let sliced = etherparse::SlicedPacket::from_ip(buf).ok()?;
 
     let ip_header = match sliced.net? {
@@ -44,34 +48,41 @@ fn parse_packet(buf: &[u8]) -> Option<(FiveTuple, HostPacket)> {
         _ => return None, // Only handle IPv4
     };
 
-    let tcp_slice = match sliced.transport? {
-        etherparse::TransportSlice::Tcp(tcp) => tcp,
-        _ => return None,
-    };
-
     let src_ip = ip_header.header().source_addr().octets();
     let dst_ip = ip_header.header().destination_addr().octets();
-    let src_port = tcp_slice.source_port();
-    let dst_port = tcp_slice.destination_port();
 
-    Some((
-        FiveTuple {
-            src_ip,
-            dst_ip,
-            src_port,
-            dst_port,
-        },
-        HostPacket {
-            seq: tcp_slice.sequence_number(),
-            ack: tcp_slice.acknowledgment_number(),
-            syn: tcp_slice.syn(),
-            ack_flag: tcp_slice.ack(),
-            rst: tcp_slice.rst(),
-            fin: tcp_slice.fin(),
-            psh: tcp_slice.psh(),
-            payload: tcp_slice.payload().to_vec(),
-        },
-    ))
+    match sliced.transport? {
+        etherparse::TransportSlice::Tcp(tcp) => {
+            let src_port = tcp.source_port();
+            let dst_port = tcp.destination_port();
+            let syn = tcp.syn();
+            Some(ParsedPacket::Tcp {
+                five_tuple: FiveTuple {
+                    src_ip,
+                    dst_ip,
+                    src_port,
+                    dst_port,
+                    protocol: Protocol::Tcp,
+                },
+                syn,
+            })
+        }
+        etherparse::TransportSlice::Udp(udp) => {
+            let src_port = udp.source_port();
+            let dst_port = udp.destination_port();
+            Some(ParsedPacket::Udp {
+                five_tuple: FiveTuple {
+                    src_ip,
+                    dst_ip,
+                    src_port,
+                    dst_port,
+                    protocol: Protocol::Udp,
+                },
+                payload: udp.payload().to_vec(),
+            })
+        }
+        _ => None,
+    }
 }
 
 fn build_tcp_packet(
@@ -88,21 +99,7 @@ fn build_tcp_packet(
     psh: bool,
     payload: &[u8],
 ) -> Vec<u8> {
-    let ip_header_len = etherparse::Ipv4Header::MIN_LEN;
-    let tcp_header_len = etherparse::TcpHeader::MIN_LEN;
-    let total_len = ip_header_len + tcp_header_len + payload.len();
-
-    let mut ip_header = etherparse::Ipv4Header {
-        source: src_ip,
-        destination: dst_ip,
-        time_to_live: 64,
-        protocol: etherparse::IpNumber::TCP,
-        total_len: total_len as u16,
-        ..Default::default()
-    };
-    ip_header.header_checksum = ip_header.calc_header_checksum();
-
-    let mut tcp_header = etherparse::TcpHeader {
+    let tcp_header = etherparse::TcpHeader {
         source_port: src_port,
         destination_port: dst_port,
         sequence_number: seq,
@@ -115,15 +112,12 @@ fn build_tcp_packet(
         window_size: 64240,
         ..Default::default()
     };
-    tcp_header.checksum = tcp_header
-        .calc_checksum_ipv4(&ip_header, payload)
-        .expect("Failed to calculate TCP checksum");
 
-    let mut buf = Vec::with_capacity(total_len);
-    ip_header.write(&mut buf).unwrap();
-    tcp_header.write(&mut buf).unwrap();
-    buf.extend_from_slice(payload);
+    let builder = etherparse::PacketBuilder::ipv4(src_ip, dst_ip, 64)
+        .tcp_header(tcp_header);
 
+    let mut buf = Vec::with_capacity(builder.size(payload.len()));
+    builder.write(&mut buf, payload).unwrap();
     buf
 }
 
@@ -131,18 +125,20 @@ async fn establish_proxy_connection(
     config: &ClientConfig,
     target_addr: &str,
     target_port: u16,
-) -> Result<TcpStream, ProxyError> {
+    protocol: Protocol,
+) -> Result<(TcpStream, String), ProxyError> {
     let mut stream = TcpStream::connect(&config.server_addr).await?;
     let msg = Message::NewStream {
         username: config.username.clone(),
         key: config.key.clone(),
         target_addr: target_addr.to_string(),
         target_port,
+        protocol,
     };
     write_message(&mut stream, &msg).await?;
     let resp = read_message(&mut stream).await?;
     match resp {
-        Message::Response { success: true, .. } => Ok(stream),
+        Message::Response { success: true, message } => Ok((stream, message)),
         Message::Response {
             success: false,
             message,
@@ -154,7 +150,7 @@ async fn establish_proxy_connection(
 async fn handle_stream(
     dev: Arc<tun_rs::AsyncDevice>,
     five_tuple: FiveTuple,
-    mut rx: mpsc::Receiver<HostPacket>,
+    mut rx: mpsc::Receiver<Vec<u8>>,
     config: ClientConfig,
     registry: StreamRegistry,
 ) {
@@ -164,18 +160,37 @@ async fn handle_stream(
     let dst_port = five_tuple.dst_port;
 
     // 1. Wait for SYN packet from the channel to initialize
-    let syn_packet = match rx.recv().await {
+    let first_packet = match rx.recv().await {
         Some(p) => p,
         None => return,
     };
 
-    if !syn_packet.syn {
+    let sliced = match etherparse::SlicedPacket::from_ip(&first_packet) {
+        Ok(s) => s,
+        Err(_) => {
+            remove_from_registry(&registry, &five_tuple).await;
+            return;
+        }
+    };
+
+    let tcp_slice = match sliced.transport.and_then(|t| match t {
+        etherparse::TransportSlice::Tcp(tcp) => Some(tcp),
+        _ => None,
+    }) {
+        Some(tcp) => tcp,
+        None => {
+            remove_from_registry(&registry, &five_tuple).await;
+            return;
+        }
+    };
+
+    if !tcp_slice.syn() {
         // Not a SYN packet, ignore and abort
         remove_from_registry(&registry, &five_tuple).await;
         return;
     }
 
-    let host_seq = syn_packet.seq;
+    let host_seq = tcp_slice.sequence_number();
     let mut our_seq = rand::random::<u32>(); // Random initial sequence number
     let mut expected_host_seq = host_seq.wrapping_add(1);
 
@@ -215,8 +230,8 @@ async fn handle_stream(
         "Connecting to proxy for target {}:{}...",
         target_addr, target_port
     );
-    let proxy_stream = match establish_proxy_connection(&config, &target_addr, target_port).await {
-        Ok(stream) => stream,
+    let (proxy_stream, _) = match establish_proxy_connection(&config, &target_addr, target_port, Protocol::Tcp).await {
+        Ok(res) => res,
         Err(e) => {
             eprintln!("Failed to establish proxy connection: {:?}", e);
             // Send RST packet to host to reject the connection
@@ -244,18 +259,31 @@ async fn handle_stream(
     let mut handshake_completed = false;
     let mut early_data_buffer = Vec::new();
 
-    while let Some(packet) = rx.recv().await {
-        if packet.rst {
+    while let Some(packet_bytes) = rx.recv().await {
+        let sliced = match etherparse::SlicedPacket::from_ip(&packet_bytes) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let tcp_slice = match sliced.transport.and_then(|t| match t {
+            etherparse::TransportSlice::Tcp(tcp) => Some(tcp),
+            _ => None,
+        }) {
+            Some(tcp) => tcp,
+            None => continue,
+        };
+
+        if tcp_slice.rst() {
             // RST received
             remove_from_registry(&registry, &five_tuple).await;
             return;
         }
-        if packet.ack_flag && packet.ack == our_seq && packet.seq == expected_host_seq {
+        if tcp_slice.ack() && tcp_slice.acknowledgment_number() == our_seq && tcp_slice.sequence_number() == expected_host_seq {
             handshake_completed = true;
+            let payload = tcp_slice.payload();
             // If the handshake ACK has payload, buffer it
-            if !packet.payload.is_empty() {
-                early_data_buffer.extend_from_slice(&packet.payload);
-                expected_host_seq = expected_host_seq.wrapping_add(packet.payload.len() as u32);
+            if !payload.is_empty() {
+                early_data_buffer.extend_from_slice(payload);
+                expected_host_seq = expected_host_seq.wrapping_add(payload.len() as u32);
             }
             break;
         }
@@ -296,12 +324,24 @@ async fn handle_stream(
 
     // Task A: Host to Proxy
     let host_to_proxy = async move {
-        while let Some(packet) = rx.recv().await {
-            if packet.rst {
+        while let Some(packet_bytes) = rx.recv().await {
+            let sliced = match etherparse::SlicedPacket::from_ip(&packet_bytes) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let tcp_slice = match sliced.transport.and_then(|t| match t {
+                etherparse::TransportSlice::Tcp(tcp) => Some(tcp),
+                _ => None,
+            }) {
+                Some(tcp) => tcp,
+                None => continue,
+            };
+
+            if tcp_slice.rst() {
                 // RST received
                 break;
             }
-            if packet.fin {
+            if tcp_slice.fin() {
                 // FIN received
                 expected_host_seq = expected_host_seq.wrapping_add(1);
                 // Send FIN-ACK back
@@ -323,9 +363,10 @@ async fn handle_stream(
                 let _ = proxy_writer.shutdown().await;
                 break;
             }
-            if !packet.payload.is_empty() {
-                if packet.seq == expected_host_seq {
-                    if let Err(e) = proxy_writer.write_all(&packet.payload).await {
+            let payload = tcp_slice.payload();
+            if !payload.is_empty() {
+                if tcp_slice.sequence_number() == expected_host_seq {
+                    if let Err(e) = proxy_writer.write_all(payload).await {
                         eprintln!("Failed to write to proxy socket: {:?}", e);
                         break;
                     }
@@ -333,7 +374,7 @@ async fn handle_stream(
                         eprintln!("Failed to flush proxy socket: {:?}", e);
                         break;
                     }
-                    expected_host_seq = expected_host_seq.wrapping_add(packet.payload.len() as u32);
+                    expected_host_seq = expected_host_seq.wrapping_add(payload.len() as u32);
 
                     // Send TCP ACK back to host
                     let ack_pkt = build_tcp_packet(
@@ -428,7 +469,186 @@ async fn handle_stream(
 
 async fn remove_from_registry(registry: &StreamRegistry, five_tuple: &FiveTuple) {
     let mut reg = registry.lock().await;
-    reg.remove(five_tuple);
+    reg.tcp_streams.remove(five_tuple);
+}
+
+async fn remove_udp_from_registry(
+    registry: &StreamRegistry,
+    five_tuple: &FiveTuple,
+    session_id: u32,
+) {
+    let mut reg = registry.lock().await;
+    reg.udp_streams.remove(five_tuple);
+    reg.udp_tuple_to_id.remove(five_tuple);
+    if session_id != 0 {
+        reg.udp_id_to_tuple.remove(&session_id);
+    }
+}
+
+struct UdpClientSessionGuard {
+    five_tuple: FiveTuple,
+    session_id: u32,
+    registry: StreamRegistry,
+}
+
+impl Drop for UdpClientSessionGuard {
+    fn drop(&mut self) {
+        let registry = self.registry.clone();
+        let five_tuple = self.five_tuple;
+        let session_id = self.session_id;
+        tokio::spawn(async move {
+            remove_udp_from_registry(&registry, &five_tuple, session_id).await;
+        });
+    }
+}
+
+fn build_udp_packet(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let builder = etherparse::PacketBuilder::ipv4(src_ip, dst_ip, 64)
+        .udp(src_port, dst_port);
+    let mut buf = Vec::with_capacity(builder.size(payload.len()));
+    builder.write(&mut buf, payload).unwrap();
+    buf
+}
+async fn handle_udp_stream(
+    _dev: Arc<tun_rs::AsyncDevice>,
+    five_tuple: FiveTuple,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    config: ClientConfig,
+    registry: StreamRegistry,
+    client_udp_socket: Arc<UdpSocket>,
+    server_udp_addr: SocketAddr,
+) {
+    let src_ip = five_tuple.src_ip;
+    let dst_ip = five_tuple.dst_ip;
+    let src_port = five_tuple.src_port;
+    let dst_port = five_tuple.dst_port;
+
+    let target_ip_str = format!("{}.{}.{}.{}", dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3]);
+    let (target_addr, target_port) = if target_ip_str == "10.0.0.1" {
+        (config.target_addr.clone(), config.target_port)
+    } else {
+        (target_ip_str, dst_port)
+    };
+
+    println!(
+        "Connecting to proxy for target UDP {}:{}...",
+        target_addr, target_port
+    );
+    let (mut tcp_stream, session_id_str) = match establish_proxy_connection(&config, &target_addr, target_port, Protocol::Udp).await {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("Failed to establish UDP proxy connection: {:?}", e);
+            remove_udp_from_registry(&registry, &five_tuple, 0).await;
+            return;
+        }
+    };
+
+    let session_id = match session_id_str.parse::<u32>() {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("Failed to parse session ID '{}': {:?}", session_id_str, e);
+            remove_udp_from_registry(&registry, &five_tuple, 0).await;
+            return;
+        }
+    };
+
+    println!(
+        "UDP session established with ID {} for {}:{}",
+        session_id, target_addr, target_port
+    );
+
+    let last_activity = Arc::new(Mutex::new(tokio::time::Instant::now()));
+
+    // Register session mappings
+    {
+        let mut reg = registry.lock().await;
+        reg.udp_tuple_to_id.insert(five_tuple, session_id);
+        reg.udp_id_to_tuple.insert(session_id, (five_tuple, last_activity.clone()));
+    }
+
+    // Initialize drop guard for automatic session cleanup
+    let _guard = UdpClientSessionGuard {
+        five_tuple,
+        session_id,
+        registry: registry.clone(),
+    };
+
+    let mut check_interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
+    let mut keepalive_interval = tokio::time::interval(tokio::time::Duration::from_secs(15));
+    let mut dummy_buf = [0u8; 1];
+
+    loop {
+        tokio::select! {
+            // Receive UDP payload from host (via channel)
+            payload_opt = rx.recv() => {
+                match payload_opt {
+                    Some(payload) => {
+                        {
+                            let mut lock = last_activity.lock().await;
+                            *lock = tokio::time::Instant::now();
+                        }
+                        let mut encap_pkt = Vec::with_capacity(4 + payload.len());
+                        encap_pkt.extend_from_slice(&session_id.to_be_bytes());
+                        encap_pkt.extend_from_slice(&payload);
+
+                        if let Err(e) = client_udp_socket.send_to(&encap_pkt, server_udp_addr).await {
+                            eprintln!("Failed to send UDP payload to proxy server: {:?}", e);
+                            break;
+                        }
+                    }
+                    None => {
+                        break;
+                    }
+                }
+            }
+            // Monitor TCP control connection
+            res = tcp_stream.read(&mut dummy_buf) => {
+                match res {
+                    Ok(0) => {
+                        println!("TCP control connection closed by proxy server");
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("TCP control connection error: {:?}", e);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            // UDP NAT Keepalive
+            _ = keepalive_interval.tick() => {
+                let last = { *last_activity.lock().await };
+                if last.elapsed() >= tokio::time::Duration::from_secs(15) {
+                    let encap_pkt = session_id.to_be_bytes().to_vec();
+                    if let Err(e) = client_udp_socket.send_to(&encap_pkt, server_udp_addr).await {
+                        eprintln!("Failed to send UDP keepalive packet: {:?}", e);
+                    }
+                }
+            }
+            // Inactivity check
+            _ = check_interval.tick() => {
+                let last = { *last_activity.lock().await };
+                if last.elapsed() >= tokio::time::Duration::from_secs(60) {
+                    println!("UDP session {} timed out due to inactivity", session_id);
+                    break;
+                }
+            }
+        }
+    }
+
+    println!(
+        "UDP session closed: {}:{} -> {}:{}",
+        format!("{}.{}.{}.{}", src_ip[0], src_ip[1], src_ip[2], src_ip[3]),
+        src_port,
+        target_addr,
+        target_port
+    );
 }
 
 #[tokio::main]
@@ -446,6 +666,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.server_addr
     );
 
+    // Resolve server's UDP address
+    let server_udp_addrs = tokio::net::lookup_host(&config.server_addr)
+        .await?
+        .collect::<Vec<_>>();
+    let server_udp_addr = server_udp_addrs.first().copied().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "Could not resolve server address",
+        )
+    })?;
+
     // Create the TUN interface. Assigning 10.0.0.1 with subnet mask prefix /24.
     let dev = DeviceBuilder::new()
         .name("ProxyTUN")
@@ -455,33 +686,123 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dev = Arc::new(dev);
     println!("TUN device 'ProxyTUN' created successfully with IP 10.0.0.1");
 
-    let registry: StreamRegistry = Arc::new(Mutex::new(HashMap::new()));
+    let registry: StreamRegistry = Arc::new(Mutex::new(Registry {
+        tcp_streams: HashMap::new(),
+        udp_streams: HashMap::new(),
+        udp_tuple_to_id: HashMap::new(),
+        udp_id_to_tuple: HashMap::new(),
+    }));
+
+    // Bind client global UDP socket
+    let client_udp_socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+    println!("Client UDP socket bound to {}", client_udp_socket.local_addr()?);
+
+    // Spawn client global UDP socket receiver task
+    let client_udp_socket_clone = client_udp_socket.clone();
+    let registry_clone = registry.clone();
+    let dev_clone = dev.clone();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 65535];
+        loop {
+            match client_udp_socket_clone.recv_from(&mut buf).await {
+                Ok((n, from_addr)) => {
+                    if from_addr != server_udp_addr {
+                        continue; // Ignore packets from unauthorized sources
+                    }
+                    if n < 4 {
+                        continue;
+                    }
+                    let session_id = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                    let payload = &buf[4..n];
+
+                    let five_tuple_opt = {
+                        let reg = registry_clone.lock().await;
+                        if let Some((five_tuple, last_activity)) = reg.udp_id_to_tuple.get(&session_id) {
+                            {
+                                let mut lock = last_activity.lock().await;
+                                *lock = tokio::time::Instant::now();
+                            }
+                            Some(*five_tuple)
+                        } else {
+                            None
+                        }
+                    };
+
+                    if let Some(five_tuple) = five_tuple_opt {
+                        let pkt = build_udp_packet(
+                            five_tuple.dst_ip,
+                            five_tuple.src_ip,
+                            five_tuple.dst_port,
+                            five_tuple.src_port,
+                            payload,
+                        );
+                        if let Err(e) = dev_clone.send(&pkt).await {
+                            eprintln!("Failed to send UDP packet to TUN device: {:?}", e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Error reading from client UDP socket: {:?}", e);
+                    break;
+                }
+            }
+        }
+    });
 
     let mut buf = vec![0u8; 2048];
     loop {
         match dev.recv(&mut buf).await {
             Ok(n) => {
                 let packet_bytes = &buf[..n];
-                if let Some((five_tuple, parsed)) = parse_packet(packet_bytes) {
-                    let mut reg = registry.lock().await;
-                    if let Some(tx) = reg.get(&five_tuple) {
-                        if tx.send(parsed).await.is_err() {
-                            reg.remove(&five_tuple);
+                if let Some(parsed) = parse_packet(packet_bytes) {
+                    match parsed {
+                        ParsedPacket::Tcp { five_tuple, syn } => {
+                            let mut reg = registry.lock().await;
+                            if let Some(tx) = reg.tcp_streams.get(&five_tuple) {
+                                if tx.send(packet_bytes.to_vec()).await.is_err() {
+                                    reg.tcp_streams.remove(&five_tuple);
+                                }
+                            } else if syn {
+                                let (tx, rx) = mpsc::channel(100);
+                                reg.tcp_streams.insert(five_tuple, tx.clone());
+                                let _ = tx.send(packet_bytes.to_vec()).await;
+
+                                tokio::spawn(handle_stream(
+                                    dev.clone(),
+                                    five_tuple,
+                                    rx,
+                                    config.clone(),
+                                    registry.clone(),
+                                ));
+                            }
                         }
-                    } else if parsed.syn {
-                        // New connection request: SYN packet
-                        let (tx, rx) = mpsc::channel(100);
-                        reg.insert(five_tuple, tx.clone());
+                        ParsedPacket::Udp { five_tuple, payload } => {
+                            let mut reg = registry.lock().await;
+                            let mut has_sender = false;
+                            if let Some(tx) = reg.udp_streams.get(&five_tuple) {
+                                if tx.send(payload.clone()).await.is_ok() {
+                                    has_sender = true;
+                                } else {
+                                    reg.udp_streams.remove(&five_tuple);
+                                }
+                            }
 
-                        let _ = tx.send(parsed).await;
+                            if !has_sender {
+                                let (tx, rx) = mpsc::channel(100);
+                                reg.udp_streams.insert(five_tuple, tx.clone());
+                                let _ = tx.send(payload).await;
 
-                        tokio::spawn(handle_stream(
-                            dev.clone(),
-                            five_tuple,
-                            rx,
-                            config.clone(),
-                            registry.clone(),
-                        ));
+                                tokio::spawn(handle_udp_stream(
+                                    dev.clone(),
+                                    five_tuple,
+                                    rx,
+                                    config.clone(),
+                                    registry.clone(),
+                                    client_udp_socket.clone(),
+                                    server_udp_addr,
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -517,21 +838,67 @@ mod tests {
 
         let parsed = parse_packet(&packet);
         assert!(parsed.is_some());
-        let (tuple, parsed_pkt) = parsed.unwrap();
+        let (tuple, syn) = match parsed.unwrap() {
+            ParsedPacket::Tcp { five_tuple, syn } => (five_tuple, syn),
+            _ => panic!("Expected TCP packet"),
+        };
 
         assert_eq!(tuple.src_ip, src_ip);
         assert_eq!(tuple.dst_ip, dst_ip);
         assert_eq!(tuple.src_port, src_port);
         assert_eq!(tuple.dst_port, dst_port);
+        assert_eq!(tuple.protocol, Protocol::Tcp);
+        assert!(syn);
 
-        assert_eq!(parsed_pkt.seq, seq);
-        assert_eq!(parsed_pkt.ack, ack);
-        assert_eq!(parsed_pkt.syn, true);
-        assert_eq!(parsed_pkt.ack_flag, false);
-        assert_eq!(parsed_pkt.rst, false);
-        assert_eq!(parsed_pkt.fin, false);
-        assert_eq!(parsed_pkt.psh, false);
-        assert_eq!(parsed_pkt.payload, payload.to_vec());
+        let sliced = etherparse::SlicedPacket::from_ip(&packet).unwrap();
+        let tcp_slice = match sliced.transport.unwrap() {
+            etherparse::TransportSlice::Tcp(tcp) => tcp,
+            _ => panic!("Expected TCP packet"),
+        };
+        assert_eq!(tcp_slice.sequence_number(), seq);
+        assert_eq!(tcp_slice.acknowledgment_number(), ack);
+        assert_eq!(tcp_slice.syn(), true);
+        assert_eq!(tcp_slice.ack(), false);
+        assert_eq!(tcp_slice.rst(), false);
+        assert_eq!(tcp_slice.fin(), false);
+        assert_eq!(tcp_slice.psh(), false);
+        assert_eq!(tcp_slice.payload(), payload);
+    }
+
+    #[test]
+    fn test_udp_building_and_parsing() {
+        let src_ip = [10, 0, 0, 2];
+        let dst_ip = [10, 0, 0, 1];
+        let src_port = 12345;
+        let dst_port = 80;
+        let payload = b"hello udp";
+
+        let packet = build_udp_packet(
+            src_ip, dst_ip, src_port, dst_port, payload
+        );
+
+        let parsed = parse_packet(&packet);
+        assert!(parsed.is_some());
+        let (tuple, parsed_payload) = match parsed.unwrap() {
+            ParsedPacket::Udp { five_tuple, payload } => (five_tuple, payload),
+            _ => panic!("Expected UDP packet"),
+        };
+
+        assert_eq!(tuple.src_ip, src_ip);
+        assert_eq!(tuple.dst_ip, dst_ip);
+        assert_eq!(tuple.src_port, src_port);
+        assert_eq!(tuple.dst_port, dst_port);
+        assert_eq!(tuple.protocol, Protocol::Udp);
+        assert_eq!(parsed_payload, payload);
+
+        let sliced = etherparse::SlicedPacket::from_ip(&packet).unwrap();
+        let udp_slice = match sliced.transport.unwrap() {
+            etherparse::TransportSlice::Udp(udp) => udp,
+            _ => panic!("Expected UDP packet"),
+        };
+        assert_eq!(udp_slice.source_port(), src_port);
+        assert_eq!(udp_slice.destination_port(), dst_port);
+        assert_eq!(udp_slice.payload(), payload);
     }
 
     #[test]
@@ -553,7 +920,6 @@ mod tests {
             payload,
         );
 
-        // Parsing using etherparse. Since it parses successfully, checksum verification was done
         let parsed = etherparse::SlicedPacket::from_ip(&packet);
         assert!(
             parsed.is_ok(),

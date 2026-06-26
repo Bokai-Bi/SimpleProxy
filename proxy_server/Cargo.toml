@@ -7,3 +7,4 @@ edition = "2024"
 proxy_core = { path = "../proxy_core" }
 tokio = { workspace = true }
 serde = { workspace = true }
+rand = { workspace = true }
